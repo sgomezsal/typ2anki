@@ -203,7 +203,11 @@ impl CardInfo {
         if let Some(old_hash) = cards_cache_manager.old_cache.get(&key) {
             if old_hash.ends_with(&self.content_hash) {
                 if !old_hash.starts_with(&cards_cache_manager.static_hash)
-                    && cfg.recompile_on_config_change.read().unwrap().unwrap()
+                    && cfg
+                        .recompile_on_config_change
+                        .read()
+                        .unwrap()
+                        .unwrap_or(false)
                 {
                     self.modification_status = CardModificationStatus::Updated;
                 } else {
