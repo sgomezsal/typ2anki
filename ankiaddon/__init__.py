@@ -1,28 +1,36 @@
 from enum import Enum
-import shutil
-import sys
-from aqt import mw
-from aqt.utils import showInfo
-import subprocess
-import os
-import pathlib
 import json
-from typing import TypedDict, List, Union, Optional
+import pathlib
 import shlex
+import shutil
+import subprocess
+import sys
+from typing import List, Optional, TypedDict, Union
+
+from aqt import mw
+import aqt.qt as qt
+from aqt.utils import showInfo
+
 from .detect_backend import check_backend
 
-
-import aqt.qt as qt
+IS_WINDOWS = sys.platform == "win32"
 
 ADDON_DIR = str(pathlib.Path(__file__).parent.resolve())
 BACKEND_PATH: Optional[str] = None
 
 
 def get_python_path() -> str:
-    l = ["python3", "python"]
-    for p in l:
-        if shutil.which(p):
-            return shutil.which(p)  # type: ignore
+    if IS_WINDOWS:
+        for candidate in ("python", "py"):
+            found = shutil.which(candidate)
+            if found:
+                return found
+        return sys.executable
+
+    for candidate in ("python3", "python"):
+        found = shutil.which(candidate)
+        if found:
+            return found
     return sys.executable
 
 
@@ -57,27 +65,53 @@ class Config(TypedDict):
     options_clis: dict[str, str]
 
 
+def _resolve_backend_executable() -> str:
+    if not BACKEND_PATH:
+        raise ValueError("BACKEND_PATH is not set")
+    return shutil.which(BACKEND_PATH) or BACKEND_PATH
+
+
 def convert_to_user_cli_command(params: list[str]) -> str:
     if not BACKEND_PATH:
         raise ValueError("BACKEND_PATH is not set")
-    command = [BACKEND_PATH] + [shlex.quote(arg) for arg in params]
-    return " ".join(command)
+    argv = [BACKEND_PATH, *params]
+    if IS_WINDOWS:
+        return subprocess.list2cmdline(argv)
+    return " ".join(shlex.quote(arg) for arg in argv)
+
+
+def _background_subprocess_kwargs(capture: bool) -> dict:
+    kwargs: dict = {"cwd": ADDON_DIR}
+    if capture:
+        kwargs.update(capture_output=True, text=True)
+    if IS_WINDOWS:
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return kwargs
 
 
 def call_typ2anki_cli(params: list[str], showUser: bool):
-    if not BACKEND_PATH:
-        raise ValueError("BACKEND_PATH is not set")
-    command = [BACKEND_PATH] + params
+    backend = _resolve_backend_executable()
+    command = [backend, *params]
     if showUser:
-        subprocess.run(command, shell=True, cwd=ADDON_DIR)
-    else:
-        result = subprocess.run(
-            command, capture_output=True, text=True, cwd=ADDON_DIR
-        )
-        return result
+        if IS_WINDOWS:
+            return subprocess.run(
+                ["cmd.exe", "/c", subprocess.list2cmdline(command)],
+                cwd=ADDON_DIR,
+            )
+        return subprocess.run(command, shell=True, cwd=ADDON_DIR)
+    return subprocess.run(
+        command, **_background_subprocess_kwargs(capture=True)
+    )
 
 
 def detect_terminal() -> Optional[list[str]]:
+    if IS_WINDOWS:
+        for exe in ("wt.exe", "cmd.exe"):
+            found = shutil.which(exe)
+            if found:
+                return [found]
+        return None
+
     terminals = [
         ["wezterm", "start", "--"],
         ["alacritty", "-e"],
@@ -94,9 +128,34 @@ def detect_terminal() -> Optional[list[str]]:
         ["urxvt", "-e"],
     ]
     for term in terminals:
-        if shutil.which(term[0] if isinstance(term, list) else term):
-            return term if isinstance(term, list) else [term]
+        if shutil.which(term[0]):
+            return term
     return None
+
+
+def _launch_in_terminal(
+    terminal: list[str], argv: list[str], keep_open: bool = True
+) -> None:
+    if IS_WINDOWS:
+        term_exe = terminal[0].lower()
+        cmdline = subprocess.list2cmdline(argv)
+        if term_exe.endswith("wt.exe"):
+            # Windows Terminal subcommand syntax differs from POSIX -e flags.
+            subprocess.Popen(
+                [
+                    terminal[0],
+                    "new-tab",
+                    "cmd.exe",
+                    "/k" if keep_open else "/c",
+                    cmdline,
+                ]
+            )
+        else:
+            flag = "/k" if keep_open else "/c"
+            subprocess.Popen([terminal[0], flag, cmdline])
+        return
+
+    subprocess.Popen(terminal + argv)
 
 
 def openBackendSetup() -> None:
@@ -117,6 +176,7 @@ def openBackendSetup() -> None:
     else:
         fatal_error = True
         err = "Unknown error detecting backend."
+
     if not err:
         openFileChoser()
         return
@@ -125,22 +185,35 @@ def openBackendSetup() -> None:
     mw.objBackendDialog = dialog  # type: ignore
     dialog.setWindowTitle("typ2anki: Backend Setup")
     layout = qt.QVBoxLayout(dialog)
+
     label = qt.QLabel()
     label.setWordWrap(True)
+    extra_note = (
+        "\n\nAutomatic backend setup is disabled on Windows; install or configure typ2anki manually."
+        if IS_WINDOWS
+        else ""
+    )
     if fatal_error:
         label.setText(
             "A fatal error occurred while detecting the typ2anki backend:\n"
             + str(err)
+            + extra_note
         )
     else:
         label.setText(
             "An error occurred while detecting the typ2anki backend:\n"
             + str(err)
             + "\n\nYou can try to set up the backend again, or ignore this error and choose a file or folder to compile."
+            + extra_note
         )
     layout.addWidget(label)
+
     install_button = qt.QPushButton("Set up/update Backend")
+    install_button.setEnabled(not IS_WINDOWS)
+    if IS_WINDOWS:
+        install_button.setToolTip("Disabled on Windows")
     layout.addWidget(install_button)
+
     if not fatal_error:
         skip_button = qt.QPushButton("Ignore error")
         layout.addWidget(skip_button)
@@ -155,13 +228,18 @@ def openBackendSetup() -> None:
         skip_button.clicked.connect(skip_backend_setup)
 
     def setup_backend():
+        if IS_WINDOWS:
+            showInfo("Automatic backend setup is disabled on Windows.")
+            return
+        script_path = str(pathlib.Path(ADDON_DIR) / "detect_backend.py")
         terminal = detect_terminal()
         if terminal:
-            a = terminal + [get_python_path(), ADDON_DIR + "/detect_backend.py"]
-            subprocess.Popen(a)
+            _launch_in_terminal(
+                terminal, [get_python_path(), script_path], keep_open=True
+            )
         else:
             showInfo(
-                f"No terminal emulator found. Please run {ADDON_DIR}/detect_backend.py manually."
+                f"No terminal emulator found. Please run {script_path} manually."
             )
 
     install_button.clicked.connect(setup_backend)
@@ -171,8 +249,6 @@ def openBackendSetup() -> None:
 
 
 def openFileChoser() -> None:
-    # onChosenFile("/home/gm/Downloads/anki-sup (89).zip")
-    # return
     try:
         mw.objFileDialog.close()  # type: ignore
     except Exception:
@@ -214,7 +290,6 @@ def onChosenFile(file_path: str) -> None:
         mw.objFileDialog.close()  # type: ignore
     except Exception:
         pass
-    # showInfo(f"You selected: {file_path}")
     r = call_typ2anki_cli(["--print-config", file_path], False)
     if r:
         if r.returncode == 0:
@@ -226,13 +301,6 @@ def onChosenFile(file_path: str) -> None:
                         config["options_clis"][option["id"]] = option[
                             "cli_name"
                         ]
-                # showInfo(
-                #     str(
-                #         convert_to_user_cli_command(
-                #             get_typ2anki_command(["--dry-run", file_path])
-                #         )
-                #     )
-                # )
                 show_config_dialog(config, file_path)
             except json.JSONDecodeError as e:
                 showInfo(f"Failed to decode JSON: {e}\nRaw output: {r.stdout}")
@@ -245,27 +313,23 @@ def onChosenFile(file_path: str) -> None:
 def show_config_dialog(config: "Config", file_path: str):
     dialog = qt.QDialog(mw)
     dialog.setWindowTitle("typ2anki: Configuration Overrides")
-    layout = qt.QFormLayout(dialog)  # Use QFormLayout for key-value pairs
+    layout = qt.QFormLayout(dialog)
 
-    # Add a paragraph
     description_label = qt.QLabel("Edit the compilation configuration")
     layout.addRow(description_label)
 
-    # Add a header row for the override checkbox
     header_layout = qt.QHBoxLayout()
     header_label = qt.QLabel("Override setting")
     header_layout.addWidget(header_label)
     header_layout.addStretch(1)
-    layout.addRow("", header_layout)  # Empty label for the header row
+    layout.addRow("", header_layout)
 
-    widgets = {}  # Store widgets for each option
+    widgets = {}
 
-    # Add a textarea
     command_text_edit = qt.QTextEdit()
     command_text_edit.setReadOnly(True)
 
     def add_separator():
-        # Add a horizontal line
         line = qt.QLabel("-" * 150)
         layout.addRow(line)
 
@@ -325,11 +389,9 @@ def show_config_dialog(config: "Config", file_path: str):
         option_value = option["value"]
         option_source = option["source"]
 
-        # Create a checkbox for enabling/disabling override
         override_checkbox = qt.QCheckBox()
-        override_checkbox.setChecked(False)  # Initially unchecked
+        override_checkbox.setChecked(False)
 
-        # Create an appropriate widget based on the option type
         if option_type == "str":
             input_widget = qt.QLineEdit(str(option_value))
         elif option_type == "int":
@@ -343,15 +405,12 @@ def show_config_dialog(config: "Config", file_path: str):
                 ",".join(option_value)
                 if isinstance(option_value, list)
                 else str(option_value)
-            )  # Join list with commas for display
+            )
         else:
-            input_widget = qt.QLineEdit(
-                str(option_value)
-            )  # Default to text input
+            input_widget = qt.QLineEdit(str(option_value))
 
-        input_widget.setEnabled(False)  # Initially disabled
+        input_widget.setEnabled(False)
 
-        # Function to enable/disable the input widget based on checkbox state
         def toggle_widget(checkbox, widget):
             widget.setEnabled(checkbox.isChecked())
             update_command_text()
@@ -371,7 +430,6 @@ def show_config_dialog(config: "Config", file_path: str):
 
         input_widget.setToolTip(option["help"])
 
-        # Add widgets to the layout with the option ID as the label
         label = f"{option_id} ({resolve_key_source(option_source)})"
         hbox = qt.QHBoxLayout()
         hbox.addWidget(override_checkbox)
@@ -389,7 +447,6 @@ def show_config_dialog(config: "Config", file_path: str):
 
     layout.addRow("Command to execute:", command_text_edit)
 
-    # Add a button to copy the command
     def copy_command():
         command = generate_command()
         c = qt.QApplication.clipboard()
@@ -398,7 +455,7 @@ def show_config_dialog(config: "Config", file_path: str):
             showInfo("Command copied to clipboard.")
         else:
             showInfo(
-                "Failed to copy command to clipboard; couldn't access cliboard."
+                "Failed to copy command to clipboard; couldn't access clipboard."
             )
 
     copy_button = qt.QPushButton(
@@ -409,24 +466,20 @@ def show_config_dialog(config: "Config", file_path: str):
 
     terminal = detect_terminal()
     if terminal:
-        terminal_button = qt.QPushButton(f"Open in {terminal[0]}")
+        terminal_button = qt.QPushButton(
+            f"Open in {pathlib.Path(terminal[0]).name}"
+        )
 
         def terminal_button_click():
-            if not BACKEND_PATH:
-                raise ValueError("BACKEND_PATH is not set")
-            a = terminal + [
-                BACKEND_PATH,
-                "-i",
-                *generate_command_params(),
-            ]
-            subprocess.Popen(a)
+            backend = _resolve_backend_executable()
+            argv = [backend, "-i", *generate_command_params()]
+            _launch_in_terminal(terminal, argv, keep_open=True)
 
         terminal_button.clicked.connect(terminal_button_click)
         layout.addRow(terminal_button)
 
     def on_ok():
         update_command_text()
-        # showInfo(str(convert_to_user_cli_command(get_typ2anki_command(params))))
         dialog.close()
 
     add_separator()
@@ -436,19 +489,8 @@ def show_config_dialog(config: "Config", file_path: str):
     layout.addRow(ok_button)
 
     dialog.setLayout(layout)
-    update_command_text()  # Initial update
+    update_command_text()
     dialog.show()
-
-
-# Check if it's linux
-if sys.platform != "linux":
-    showInfo(
-        "This addon is only supported on Linux. Please use the typ2anki cli directly."
-    )
-    sys.exit(1)
-
-# with open(ADDON_DIR + "/python_exec.txt", "w") as f:
-#     f.write(sys.executable)
 
 
 action = qt.QAction("typ2anki", mw)
