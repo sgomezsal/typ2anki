@@ -161,12 +161,16 @@ impl TypstWrapperWorld {
 
     /// Downloads the package and returns the system path of the unpacked package.
     fn download_package(&self, package: &PackageSpec) -> PackageResult<PathBuf> {
-        let package_subdir = format!("{}/{}/{}", package.namespace, package.name, package.version);
+        let package_id = format!("{}/{}/{}", package.namespace, package.name, package.version);
+        // Use a directory concatenation method from the standard library to ensure that the path is constructed correctly across different operating systems.
+        let path = self
+            .cache_directory
+            .join(package.namespace.to_string())
+            .join(package.name.to_string())
+            .join(package.version.to_string());
 
-        let lock = self.get_package_lock(package_subdir.as_str());
+        let lock = self.get_package_lock(&package_id);
         let _guard = lock.lock().expect("poisoned lock");
-
-        let path = self.cache_directory.join(package_subdir);
 
         if path.exists() {
             return Ok(path);
